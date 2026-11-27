@@ -1,0 +1,419 @@
+#!/usr/bin/env bash
+
+set -u
+
+readonly SCRIPT_NAME="Android Camera Webcam"
+
+
+abort() {
+    yad --error \
+        --borders=20 \
+        --title="$SCRIPT_NAME" \
+        --text="$1" \
+        --button="Close:1" \
+        >/dev/null 2>&1 || true
+    exit 1
+}
+
+require_commands() {
+    local missing=()
+    local command_name
+
+    for command_name in adb scrcpy yad v4l2-ctl; do
+        command -v "$command_name" >/dev/null 2>&1 || missing+=("$command_name")
+    done
+
+    if ((${#missing[@]} > 0)); then
+        abort "Missing required commands:\n\n${missing[*]}\n\nInstall the required packages and try again."
+    fi
+}
+
+wait_for_phone() {
+    while :; do
+        local device_lines
+        device_lines="$(adb devices | awk 'NR > 1 && $2 == "device" {print $1}')"
+
+        if [[ -n "$device_lines" ]]; then
+            printf '%s\n' "$device_lines"
+            return 0
+        fi
+
+        yad --question \
+            --borders=20 \
+            --title="$SCRIPT_NAME" \
+            --text="No authorized Android device was found.\n\nConnect the phone, enable USB debugging, and authorize this computer on the phone.\n\nPress OK to check again or Cancel to quit." \
+            --width=430 \
+            --button="Cancel:1" \
+            --button="OK:0" \
+            >/dev/null 2>&1 || return 1
+    done
+}
+
+select_device() {
+    local devices=()
+    local serial
+    local selection
+
+    local device_lines
+    device_lines="$(wait_for_phone)" || return 1
+
+    while IFS= read -r serial; do
+        [[ -n "$serial" ]] && devices+=("$serial")
+    done <<< "$device_lines"
+
+    if ((${#devices[@]} == 1)); then
+        printf '%s\n' "${devices[0]}"
+        return 0
+    fi
+
+    local device_options=""
+    for serial in "${devices[@]}"; do
+        device_options+="${serial}!"
+    done
+    device_options="${device_options%!}"
+
+    selection="$(yad --form \
+        --borders=20 \
+        --title="$SCRIPT_NAME" \
+        --text="Select the Android device:" \
+        --width=430 \
+        --separator='|' \
+        --field="Device:CB" "$device_options" \
+        --button="Cancel:1" \
+        --button="OK:0" \
+        2>/dev/null)" || return 1
+
+    printf '%s\n' "${selection%%|*}"
+}
+
+camera_ids() {
+    local serial="$1"
+    local output
+
+    output="$(scrcpy --serial="$serial" --list-cameras 2>&1 || true)"
+
+    # Current scrcpy output contains lines such as:
+    # --camera-id=0    (back, 4624x3468, fps={15, 24, 30}, ...)
+    # --camera-id=1    (front, 3264x2448, fps={15, 19, 24, 30}, ...)
+    grep -E -- '--camera-id=[^[:space:]]+[[:space:]]+\((back|front|external),' <<< "$output" \
+        | sed -E 's/.*--camera-id=([^[:space:]]+)[[:space:]]+\(([^,]+),.*/\1 - \2/'
+}
+
+camera_id_from_label() {
+    printf '%s\n' "${1%% - *}"
+}
+
+camera_label_from_label() {
+    if [[ "$1" == *" - "* ]]; then
+        printf '%s\n' "${1#* - }"
+    else
+        printf '%s\n' "$1"
+    fi
+}
+
+camera_sizes() {
+    local serial="$1"
+    local camera_id="$2"
+    local output
+
+    output="$(scrcpy --serial="$serial" --video-source=camera --camera-id="$camera_id" --list-camera-sizes 2>&1 || true)"
+
+    # Hardware H.264 encoders usually reject sizes above 1080p, so only offer
+    # sizes up to 1920x1088 (either orientation).
+    grep -oE '[0-9]{3,5}x[0-9]{3,5}' <<< "$output" \
+        | awk -F'x' '!seen[$0]++ && (($1 <= 1920 && $2 <= 1088) || ($1 <= 1088 && $2 <= 1920))'
+}
+
+build_camera_options() {
+    local serial="$1"
+    local camera_lines
+    local option
+
+    camera_lines="$(camera_ids "$serial")"
+    [[ -n "$camera_lines" ]] || abort "scrcpy did not report any Android cameras."
+
+    local options=""
+    while IFS= read -r option; do
+        [[ -n "$option" ]] && options+="${option}!"
+    done <<< "$camera_lines"
+
+    printf '%s\n' "${options%!}"
+}
+
+build_size_options() {
+    local serial="$1"
+    local camera_id="$2"
+    local sizes
+
+    sizes="$(camera_sizes "$serial" "$camera_id")"
+
+    if [[ -z "$sizes" ]]; then
+        # This is only a fallback for devices whose Camera2 declarations cannot
+        # be read by scrcpy. The value can still be edited in the YAD field.
+        printf '%s\n' "1920x1080!1280x720"
+        return 0
+    fi
+
+    local options=""
+    local size
+    while IFS= read -r size; do
+        [[ -n "$size" ]] && options+="${size}!"
+    done <<< "$sizes"
+    printf '%s\n' "${options%!}"
+}
+
+camera_blocker() {
+    local serial="$1"
+    local camera_id="$2"
+
+    # Lines look like:
+    # (Camera ID: 0, Cost: 33, PID: 8884, Score: 0, State: 2User Id: 0, Client Package Name: com.example.app, ...)
+    adb -s "$serial" shell dumpsys media.camera 2>/dev/null \
+        | tr -d '\r' \
+        | grep -E -- "^\(Camera ID: ${camera_id}," \
+        | sed -nE 's/.*Client Package Name: ([^,)]+).*/\1/p' \
+        | sort -u
+}
+
+check_camera_free() {
+    local serial="$1"
+    local camera_id="$2"
+    local blockers
+
+    while :; do
+        blockers="$(camera_blocker "$serial" "$camera_id")"
+        [[ -z "$blockers" ]] && return 0
+
+        yad --question \
+            --borders=20 \
+            --title="$SCRIPT_NAME" \
+            --text="Camera ${camera_id} is blocked.\n\nIt is currently in use by:\n\n${blockers}\n\nClose this app on the phone (remove it from recent apps) and press Retry." \
+            --width=430 \
+            --button="Cancel:1" \
+            --button="Retry:0" \
+            >/dev/null 2>&1 || return 1
+    done
+}
+
+loopback_devices() {
+    local devices
+    devices="$(for device in /sys/class/video4linux/video*; do
+        [[ -r "$device/name" ]] || continue
+        if grep -Eq 'v4l2loopback|Android Camera' "$device/name"; then
+            printf '/dev/%s\n' "${device##*/}"
+        fi
+    done | sort -Vu)"
+    printf '%s\n' "$devices"
+}
+
+video_devices() {
+    loopback_devices
+}
+
+authenticate_sudo() {
+    local password
+
+    # Skip the dialog if sudo credentials are still cached.
+    sudo -n -v 2>/dev/null && return 0
+
+    while :; do
+        password="$(yad --form \
+            --borders=20 \
+            --title="$SCRIPT_NAME" \
+            --text="Enter your sudo password to set up the virtual camera:" \
+            --width=430 \
+            --separator='|' \
+            --field="Password:H" "" \
+            --button="Cancel:1" \
+            --button="OK:0" \
+            2>/dev/null)" || return 1
+        password="${password%|}"
+
+        if sudo -S -p '' -v <<< "$password" 2>/dev/null; then
+            return 0
+        fi
+
+        yad --error \
+            --borders=20 \
+            --title="$SCRIPT_NAME" \
+            --text="Wrong password. Try again." \
+            --button="OK:0" \
+            >/dev/null 2>&1
+    done
+}
+
+ensure_loopback_device() {
+    local modprobe_error
+
+    # Always start from a clean module state; a stale v4l2loopback device can
+    # reject all formats with "Invalid argument".
+    if lsmod | grep -q '^v4l2loopback[[:space:]]'; then
+        if ! sudo modprobe -r v4l2loopback 2>/dev/null; then
+            abort "v4l2loopback could not be unloaded.\n\nClose applications using the virtual camera and try again."
+        fi
+    fi
+
+    if ! modprobe_error="$(sudo modprobe v4l2loopback devices=1 video_nr=-1 card_label='Android Camera' exclusive_caps=1 2>&1)"; then
+        abort "Could not create the virtual Android camera.\n\n$modprobe_error"
+    fi
+
+    if [[ -z "$(loopback_devices)" ]]; then
+        abort "v4l2loopback loaded, but no virtual camera device was created."
+    fi
+}
+
+readonly PRESET_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/android-cam/presets.tsv"
+readonly NEW_PRESET_LABEL="New configuration..."
+
+# Preset file format: one preset per line, tab separated:
+# label, serial, camera_id, resolution, fps, bitrate, v4l2_device, rotation, codec
+save_preset() {
+    local label="$1"
+    shift
+    local line
+    line="$(printf '%s\t' "$label" "$@")"
+    line="${line%$'\t'}"
+
+    mkdir -p "${PRESET_FILE%/*}"
+    touch "$PRESET_FILE"
+
+    # Replace an existing preset with the same label instead of duplicating it.
+    local tmp
+    tmp="$(mktemp)"
+    awk -F'\t' -v label="$label" '$1 != label' "$PRESET_FILE" > "$tmp"
+    printf '%s\n' "$line" >> "$tmp"
+    mv "$tmp" "$PRESET_FILE"
+}
+
+# Prints the chosen preset line, or nothing if the user wants a new configuration.
+# Returns 1 if the dialog was cancelled.
+choose_preset() {
+    [[ -s "$PRESET_FILE" ]] || return 0
+
+    local options="$NEW_PRESET_LABEL"
+    local label
+    while IFS=$'\t' read -r label _; do
+        [[ -n "$label" ]] && options+="!${label}"
+    done < "$PRESET_FILE"
+
+    local selection
+    selection="$(yad --form \
+        --borders=20 \
+        --title="$SCRIPT_NAME" \
+        --text="Select a saved configuration or create a new one:" \
+        --width=520 \
+        --separator='|' \
+        --field="Configuration:CB" "$options" \
+        --button="Cancel:1" \
+        --button="OK:0" \
+        2>/dev/null)" || return 1
+    selection="${selection%|}"
+
+    [[ "$selection" == "$NEW_PRESET_LABEL" ]] && return 0
+    awk -F'\t' -v label="$selection" '$1 == label {print; exit}' "$PRESET_FILE"
+}
+
+run_scrcpy() {
+    local serial="$1" camera_id="$2" resolution="$3" fps="$4" bitrate="$5"
+    local video_device="$6" rotation="$7" codec="$8"
+
+    printf 'Selected settings:\n'
+    printf '  Device:     %s\n' "$serial"
+    printf '  Camera id:  %s\n' "$camera_id"
+    printf '  Resolution: %s\n' "$resolution"
+    printf '  FPS:        %s\n' "$fps"
+    printf '  Bitrate:    %sM\n' "$bitrate"
+    printf '  V4L2:       %s\n' "$video_device"
+    printf '  Rotation:   %s\n' "$rotation"
+    printf '  Codec:      %s\n' "$codec"
+
+    exec scrcpy \
+        --serial="$serial" \
+        --video-source=camera \
+        --camera-id="$camera_id" \
+        --camera-size="$resolution" \
+        --camera-fps="$fps" \
+        --capture-orientation="$rotation" \
+        --video-codec="$codec" \
+        --video-bit-rate="${bitrate}M" \
+        --v4l2-sink="$video_device" \
+        --v4l2-buffer=0 \
+        --no-playback
+}
+
+main() {
+    require_commands
+    authenticate_sudo || exit 0
+    ensure_loopback_device
+
+    local preset
+    preset="$(choose_preset)" || exit 0
+
+    if [[ -n "$preset" ]]; then
+        local _label p_serial p_camera p_res p_fps p_bitrate p_v4l2 p_rot p_codec
+        IFS=$'\t' read -r _label p_serial p_camera p_res p_fps p_bitrate p_v4l2 p_rot p_codec <<< "$preset"
+
+        if ! adb devices | awk 'NR > 1 && $2 == "device" {print $1}' | grep -qxF "$p_serial"; then
+            abort "Saved device $p_serial is not connected."
+        fi
+        check_camera_free "$p_serial" "$p_camera" || exit 0
+
+        # The loopback module is reloaded on every start and may get a different
+        # device node, so fall back to the current one if the saved one is gone.
+        [[ -e "$p_v4l2" ]] || p_v4l2="$(loopback_devices | head -n 1)"
+
+        run_scrcpy "$p_serial" "$p_camera" "$p_res" "$p_fps" "$p_bitrate" "$p_v4l2" "$p_rot" "$p_codec"
+    fi
+
+    local serial
+    serial="$(select_device)" || exit 0
+
+    local camera_options
+    camera_options="$(build_camera_options "$serial")" || exit 1
+
+    local camera_label
+    camera_label="$(yad --form \
+        --borders=20 \
+        --title="$SCRIPT_NAME" \
+        --text="Select the Android camera:" \
+        --width=430 \
+        --separator='|' \
+        --field="Camera:CB" "$camera_options" \
+        --button="Cancel:1" \
+        --button="OK:0" \
+        2>/dev/null)" || exit 0
+
+    local camera_id
+    camera_id="$(camera_id_from_label "$camera_label")"
+
+    check_camera_free "$serial" "$camera_id" || exit 0
+
+    local size_options
+    size_options="$(build_size_options "$serial" "$camera_id")" || exit 1
+
+    local form_result
+    form_result="$(yad --form \
+        --borders=20 \
+        --title="$SCRIPT_NAME" \
+        --text="Configure the selected Android camera:" \
+        --width=520 \
+        --separator='|' \
+        --field="Resolution:CB" "$size_options" \
+        --field="FPS:CB" "30!24!15" \
+        --field="Bitrate (Mbit/s):CB" "16!24!32!8!12" \
+        --field="V4L2 device:CB" "$(video_devices | paste -sd'!' -)" \
+        --field="Rotation:CB" "0!90!180!270!flip0!flip90!flip180!flip270" \
+        --field="Codec:CB" "h264!h265" \
+        --button="Cancel:1" \
+        --button="OK:0" \
+        2>/dev/null)" || exit 0
+
+    IFS='|' read -r resolution fps bitrate video_device rotation codec <<< "$form_result"
+
+    save_preset "$(camera_label_from_label "${camera_label%|}") (id ${camera_id}) ${resolution} ${fps%.*}fps ${bitrate%.*}M ${codec}" \
+        "$serial" "$camera_id" "$resolution" "${fps%.*}" "${bitrate%.*}" "$video_device" "$rotation" "$codec"
+
+    run_scrcpy "$serial" "$camera_id" "$resolution" "${fps%.*}" "${bitrate%.*}" "$video_device" "$rotation" "$codec"
+}
+
+main "$@"
